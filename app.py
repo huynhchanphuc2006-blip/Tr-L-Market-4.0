@@ -1,5 +1,4 @@
 from datetime import datetime, timezone, timedelta
-import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
@@ -13,11 +12,11 @@ st.set_page_config(
 )
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
     "Accept": "application/json, text/plain, */*",
+    "Referer": "https://iboard.ssi.com.vn/",
 }
 
-# Top 10 mã có quy mô vốn lưu động & thanh khoản lớn tiêu biểu
 TOP_10_LIQUID_WC = ["GAS", "VNM", "HPG", "FPT", "MWG", "SSI", "KDH", "MBB", "TCB", "STB"]
 
 
@@ -25,50 +24,89 @@ def now_vn_str() -> str:
     return datetime.now(VN_TZ).strftime("%H:%M:%S %d/%m/%Y (UTC+7)")
 
 
+def _normalize_vnd(val: float) -> float:
+    return val * 1000.0 if 0 < val < 1000.0 else val
+
+
+def _try_fetch_one(sess: requests.Session, tk: str) -> dict | None:
+    """Thử lần lượt các endpoint công khai cho 1 mã cổ phiếu; trả về dict hoặc None."""
+    # 1. Thử endpoint SSI iBoard mới hơn (nếu có)
+    candidates = [
+        ("SSI iBoard v2", f"https://iboard-query.ssi.com.vn/stock/{tk}", None),
+        ("Simplize API", f"https://api.simplize.vn/api/company/price-overview/{tk.lower()}", None),
+        ("VNDirect DStock", "https://finfo-api.vndirect.com.vn/v4/stock_prices", {"q": f"code:{tk}", "size": 1}),
+    ]
+
+    for src_name, url, params in candidates:
+        try:
+            r = sess.get(url, params=params, timeout=4.0)
+            if r.status_code != 200:
+                continue
+            payload = r.json()
+            if not isinstance(payload, dict):
+                continue
+
+            # Parse Simplize dạng {"data": {"priceClose": ..., "volume": ...}}
+            data = payload.get("data")
+            if isinstance(data, dict):
+                raw_px = data.get("priceClose") or data.get("lastPrice") or data.get("price")
+                raw_vol = data.get("volume") or data.get("lastVol") or data.get("totalVolume") or 0.0
+                if raw_px is not None and float(raw_px) > 0:
+                    px = _normalize_vnd(float(raw_px))
+                    vol = float(raw_vol or 0.0)
+                    return {
+                        "price_vnd": px,
+                        "vol": vol,
+                        "gtgd_est": px * vol,
+                        "source": src_name,
+                        "updated_at": now_vn_str(),
+                    }
+
+            # Parse VNDirect dạng {"data": [{"close": ..., "matchPrice": ..., "accumulatedVol": ...}]}
+            if isinstance(data, list) and len(data) > 0 and isinstance(data[0], dict):
+                item = data[0]
+                raw_px = item.get("matchPrice") or item.get("close") or item.get("adClose")
+                raw_vol = item.get("accumulatedVol") or item.get("nmVolume") or 0.0
+                if raw_px is not None and float(raw_px) > 0:
+                    px = _normalize_vnd(float(raw_px))
+                    vol = float(raw_vol or 0.0)
+                    return {
+                        "price_vnd": px,
+                        "vol": vol,
+                        "gtgd_est": px * vol,
+                        "source": src_name,
+                        "updated_at": now_vn_str(),
+                    }
+        except Exception:
+            continue
+
+    return None
+
+
 @st.cache_data(ttl=25, show_spinner=False)
 def fetch_top10_prices(tickers: list[str], nonce: int) -> tuple[dict[str, dict], str]:
     _ = nonce
     results: dict[str, dict] = {}
-    errors: list[str] = []
+    missing: list[str] = []
 
     with requests.Session() as sess:
         sess.headers.update(HEADERS)
         for tk in tickers:
-            try:
-                resp = sess.get(
-                    "https://iboard-api.ssi.com.vn/statistics/company/stock-price",
-                    params={"symbol": tk},
-                    timeout=3.5,
-                )
-                if resp.status_code == 200:
-                    payload = resp.json()
-                    data = payload.get("data") if isinstance(payload, dict) else None
-                    if isinstance(data, dict) and data.get("lastPrice") is not None:
-                        raw_px = float(data["lastPrice"])
-                        if raw_px > 0:
-                            px_vnd = raw_px * 1000.0 if raw_px < 1000.0 else raw_px
-                            vol = float(data.get("lastVol") or data.get("totalVol") or 0.0)
-                            results[tk] = {
-                                "price_vnd": px_vnd,
-                                "vol": vol,
-                                "gtgd_est": px_vnd * vol,
-                                "source": "SSI iBoard",
-                                "updated_at": now_vn_str(),
-                            }
-                            continue
-                errors.append(f"{tk} (HTTP {resp.status_code})")
-            except Exception as exc:
-                errors.append(f"{tk} ({type(exc).__name__})")
+            info = _try_fetch_one(sess, tk)
+            if info is not None:
+                results[tk] = info
+            else:
+                missing.append(tk)
 
     if results:
         msg = f"Đã cập nhật {len(results)}/{len(tickers)} mã lúc {now_vn_str()}."
-        if errors:
-            msg += f" ({len(errors)} mã chưa phản hồi ở lần quét này)."
+        if missing:
+            msg += f" Chưa lấy được: {', '.join(missing)}."
         return results, msg
 
     return (
         {},
-        f"Chưa lấy được giá trực tiếp lúc {now_vn_str()} ({errors[0] if errors else 'mất kết nối'}). Đang giữ giá gần nhất nếu có.",
+        f"Các endpoint công khai hiện chưa trả dữ liệu trực tiếp cho máy chủ lúc {now_vn_str()}. Đang giữ giá gần nhất nếu có.",
     )
 
 
